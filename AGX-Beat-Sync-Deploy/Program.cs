@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Globalization;
 using Spectre.Console;
 
@@ -18,6 +18,16 @@ class Program
 
     static async Task<int> Main(string[] args)
     {
+        var urlOnly = args.Contains("--url-only");
+        if (urlOnly)
+        {
+            args = args.Where(arg => arg != "--url-only").ToArray();
+            AnsiConsole.Console = AnsiConsole.Create(new AnsiConsoleSettings
+            {
+                Out = new AnsiConsoleOutput(Console.Error)
+            });
+        }
+
         try
         {
             AnsiConsole.Write(new FigletText("AGX Beat Sync Deploy").Color(Color.Aqua));
@@ -62,10 +72,17 @@ class Program
             }
 
             // Step 5: Upload to GCS (use UTC for version folder name so builds are comparable across timezones)
-            var uploadSuccess = await UploadToGcs(zipPath, versionFolder, runtime);
+            var uploadSuccess = await UploadToGcs(zipPath, versionFolder, runtime,
+                urlOnly ? Console.Error : Console.Out);
 
             if (uploadSuccess)
             {
+                if (urlOnly)
+                {
+                    Console.WriteLine($"https://storage.googleapis.com/{GcsBucketName}/{Uri.EscapeDataString(runtime)}/{versionFolder}.zip");
+                    return 0;
+                }
+
                 AnsiConsole.MarkupLine($"[green]✓ Deployment successful![/]");
                 AnsiConsole.MarkupLine($"[cyan]Version:[/] {versionFolder}");
                 AnsiConsole.MarkupLine($"[cyan]GCS Path:[/] gs://{GcsBucketName}/{runtime}/{versionFolder}.zip");
@@ -266,7 +283,7 @@ class Program
             });
     }
 
-    static async Task<bool> UploadToGcs(string zipPath, string versionFolder, string runtime)
+    static async Task<bool> UploadToGcs(string zipPath, string versionFolder, string runtime, TextWriter output)
     {
         var destination = $"gs://{GcsBucketName}/{runtime}/{versionFolder}.zip";
         var startInfo = new ProcessStartInfo
@@ -289,8 +306,8 @@ class Program
         AnsiConsole.MarkupLine("[cyan]Uploading zip to GCS (gsutil progress below)...[/]");
         AnsiConsole.WriteLine();
 
-        var outTask = StreamOutputToConsole(process.StandardOutput);
-        var errTask = StreamOutputToConsole(process.StandardError);
+        var outTask = StreamOutputToConsole(process.StandardOutput, output);
+        var errTask = StreamOutputToConsole(process.StandardError, output);
         await process.WaitForExitAsync();
         await Task.WhenAll(outTask, errTask);
 
@@ -316,11 +333,11 @@ class Program
         return true;
     }
 
-    static async Task StreamOutputToConsole(StreamReader reader)
+    static async Task StreamOutputToConsole(StreamReader reader, TextWriter output)
     {
         var buffer = new char[4096];
         int count;
         while ((count = await reader.ReadAsync(buffer.AsMemory())) > 0)
-            Console.Out.Write(buffer.AsSpan(0, count));
+            output.Write(buffer.AsSpan(0, count));
     }
 }
