@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Globalization;
 using Spectre.Console;
 
@@ -45,37 +45,7 @@ class Program
                 return 1;
             }
 
-            // Step 3: Zip the published output
-            var versionFolder = DateTime.UtcNow.ToString("yyyy-MM-dd_HH-mm-ss", CultureInfo.InvariantCulture);
-            var zipPath = await ZipPublishDirectory(publishPath, versionFolder, runtime);
-            if (zipPath == null)
-            {
-                AnsiConsole.MarkupLine("[red]Failed to create zip archive[/]");
-                return 1;
-            }
-
-            // Step 4: Ensure GCS bucket exists
-            if (!await EnsureBucketExists())
-            {
-                AnsiConsole.MarkupLine("[red]Failed to create or verify GCS bucket[/]");
-                return 1;
-            }
-
-            // Step 5: Upload to GCS (use UTC for version folder name so builds are comparable across timezones)
-            var uploadSuccess = await UploadToGcs(zipPath, versionFolder, runtime);
-
-            if (uploadSuccess)
-            {
-                AnsiConsole.MarkupLine($"[green]✓ Deployment successful![/]");
-                AnsiConsole.MarkupLine($"[cyan]Version:[/] {versionFolder}");
-                AnsiConsole.MarkupLine($"[cyan]GCS Path:[/] gs://{GcsBucketName}/{runtime}/{versionFolder}.zip");
-                return 0;
-            }
-            else
-            {
-                AnsiConsole.MarkupLine("[red]Failed to upload to GCS[/]");
-                return 1;
-            }
+            return await DeployArchive(publishPath, runtime);
         }
         catch (Exception ex)
         {
@@ -168,159 +138,125 @@ class Program
             });
     }
 
-    static async Task<string?> ZipPublishDirectory(string publishDir, string versionFolder, string runtime)
+    static async Task<int> DeployArchive(string publishPath, string runtime)
     {
-        return await AnsiConsole.Status()
-            .Spinner(Spinner.Known.Dots)
-            .StartAsync("Zipping published output...", async _ =>
+        var version = DateTime.UtcNow.ToString("yyyy-MM-dd_HH-mm-ss", CultureInfo.InvariantCulture);
+        var destination = $"gs://{GcsBucketName}/{runtime}/{version}.zip";
+        var stage = "Zipping";
+        var timer = Stopwatch.StartNew();
+
+        try
+        {
+            AnsiConsole.MarkupLine("[cyan]Zipping published output...[/]");
+            var zipPath = Path.Combine(Path.GetTempPath(), $"agx-beat-sync-{runtime}-{version}.zip");
+            System.IO.Compression.ZipFile.CreateFromDirectory(
+                publishPath, zipPath, System.IO.Compression.CompressionLevel.Optimal, false);
+            var size = $"{new FileInfo(zipPath).Length / (1024.0 * 1024.0):F1} MiB";
+            AnsiConsole.MarkupLine($"[green]Zipped[/] {size} in {timer.Elapsed.TotalSeconds:F1}s");
+
+            try { Directory.Delete(publishPath, true); } catch { /* best-effort */ }
+
+            stage = "Uploading";
+            timer.Restart();
+            AnsiConsole.MarkupLine($"[cyan]Uploading[/] {size} to {Markup.Escape(destination)}");
+            await AnsiConsole.Status().Spinner(Spinner.Known.Dots)
+                .StartAsync("Checking GCS bucket...", async context =>
+                {
+                    var check = await RunGsutil($"ls gs://{GcsBucketName}");
+                    if (check.ExitCode != 0)
+                    {
+                        context.Status("Creating GCS bucket...");
+                        await RunGsutilOrThrow($"mb -p {GcpProjectId} gs://{GcsBucketName}", "Bucket setup");
+                    }
+
+                    context.Status($"Uploading {size}...");
+                    await RunGsutilOrThrow($"cp \"{zipPath}\" \"{destination}\"", "Upload");
+                });
+            AnsiConsole.MarkupLine($"[green]Uploaded[/] {size} in {timer.Elapsed.TotalSeconds:F1}s");
+
+            stage = "Finalizing";
+            timer.Restart();
+            AnsiConsole.MarkupLine("[cyan]Finalizing deployment...[/]");
+            try
             {
-                await Task.Yield();
-                var zipPath = Path.Combine(Path.GetTempPath(), $"agx-beat-sync-{runtime}-{versionFolder}.zip");
-                try
-                {
-                    System.IO.Compression.ZipFile.CreateFromDirectory(publishDir, zipPath, System.IO.Compression.CompressionLevel.Optimal, false);
+                File.Delete(zipPath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                AnsiConsole.MarkupLine($"[yellow]Could not delete temporary archive {Markup.Escape(zipPath)}[/]");
+            }
 
-                    var info = new FileInfo(zipPath);
-                    var sizeMb = info.Length / (1024.0 * 1024.0);
-                    AnsiConsole.MarkupLine($"[green]✓ Zipped to {Path.GetFileName(zipPath)} ({sizeMb:F1} MB)[/]");
-
-                    // Clean up unzipped publish directory now that we have the archive
-                    try { Directory.Delete(publishDir, true); } catch { /* best-effort */ }
-
-                    return zipPath;
-                }
-                catch (Exception ex)
-                {
-                    AnsiConsole.MarkupLine($"[red]Failed to create zip: {ex.Message}[/]");
-                    return null;
-                }
-            });
+            AnsiConsole.MarkupLine($"[green]Finalized[/] in {timer.Elapsed.TotalSeconds:F1}s");
+            AnsiConsole.MarkupLine("[green]✓ Deployment successful![/]");
+            AnsiConsole.MarkupLine($"[cyan]Version:[/] {version}");
+            AnsiConsole.MarkupLine($"[cyan]GCS Path:[/] {Markup.Escape(destination)}");
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            var cause = stage switch
+            {
+                "Zipping" => "Check the publish directory, temporary directory permissions, and free disk space.",
+                "Uploading" => GetUploadCause(ex),
+                _ => "Check access to the temporary archive."
+            };
+            var details = new Markup(
+                $"[bold]Stage[/] {stage} ({timer.Elapsed.TotalSeconds:F1}s)\n" +
+                $"[bold]GCS object[/] {Markup.Escape(destination)}\n" +
+                $"[bold]Likely cause[/] {Markup.Escape(cause)}\n" +
+                $"[bold]Details[/] {Markup.Escape(ex.Message)}");
+            AnsiConsole.Write(new Panel(details).Header("Deployment failed").BorderColor(Color.Red));
+            return 1;
+        }
     }
 
-    static async Task<bool> EnsureBucketExists()
+    static string GetUploadCause(Exception error)
     {
-        return await AnsiConsole.Status()
-            .Spinner(Spinner.Known.Dots)
-            .StartAsync($"Ensuring GCS bucket '{GcsBucketName}' exists...", async _ =>
-            {
-                // Check if bucket exists via `gsutil ls gs://bucket`
-                var checkInfo = new ProcessStartInfo
-                {
-                    FileName = "cmd.exe",
-                    Arguments = $"/c gsutil ls gs://{GcsBucketName}",
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
+        var message = error.Message;
+        if (error is System.ComponentModel.Win32Exception ||
+            message.Contains("not recognized", StringComparison.OrdinalIgnoreCase))
+            return "Check that the Google Cloud CLI and gsutil are installed and on PATH.";
 
-                var checkProcess = Process.Start(checkInfo);
-                if (checkProcess == null)
-                {
-                    AnsiConsole.MarkupLine("[red]Failed to start gsutil. Ensure Google Cloud SDK is installed and on PATH.[/]");
-                    return false;
-                }
-                await checkProcess.WaitForExitAsync();
+        if (message.Contains("401", StringComparison.OrdinalIgnoreCase) ||
+            message.Contains("credentials", StringComparison.OrdinalIgnoreCase))
+            return "Check Google Cloud credentials. Run gcloud auth login if needed.";
 
-                if (checkProcess.ExitCode == 0)
-                {
-                    AnsiConsole.MarkupLine($"[green]✓ Bucket '{GcsBucketName}' already exists[/]");
-                    return true;
-                }
+        if (message.Contains("403", StringComparison.OrdinalIgnoreCase) ||
+            message.Contains("AccessDenied", StringComparison.OrdinalIgnoreCase))
+            return "Check the active Google Cloud account, bucket permissions, and project billing.";
 
-                // Bucket doesn't exist — create it
-                AnsiConsole.MarkupLine($"[yellow]Bucket '{GcsBucketName}' not found. Creating...[/]");
-
-                var createInfo = new ProcessStartInfo
-                {
-                    FileName = "cmd.exe",
-                    Arguments = $"/c gsutil mb -p {GcpProjectId} gs://{GcsBucketName}",
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-
-                var createProcess = Process.Start(createInfo);
-                if (createProcess == null)
-                {
-                    AnsiConsole.MarkupLine("[red]Failed to start gsutil mb.[/]");
-                    return false;
-                }
-
-                var output = await createProcess.StandardOutput.ReadToEndAsync();
-                var error = await createProcess.StandardError.ReadToEndAsync();
-                await createProcess.WaitForExitAsync();
-
-                if (createProcess.ExitCode != 0)
-                {
-                    AnsiConsole.MarkupLine($"[red]Failed to create bucket '{GcsBucketName}':[/]");
-                    AnsiConsole.WriteLine(output);
-                    AnsiConsole.WriteLine(error);
-                    AnsiConsole.MarkupLine("[yellow]Run [bold]gcloud auth login[/] if you need to authenticate.[/]");
-                    return false;
-                }
-
-                AnsiConsole.MarkupLine($"[green]✓ Bucket '{GcsBucketName}' created[/]");
-                return true;
-            });
+        return "Check Google Cloud access, bucket availability, and network connectivity.";
     }
 
-    static async Task<bool> UploadToGcs(string zipPath, string versionFolder, string runtime)
+    static async Task RunGsutilOrThrow(string arguments, string operation)
     {
-        var destination = $"gs://{GcsBucketName}/{runtime}/{versionFolder}.zip";
-        var startInfo = new ProcessStartInfo
+        var result = await RunGsutil(arguments);
+        if (result.ExitCode != 0)
+            throw new InvalidOperationException($"{operation} failed (gsutil exit code {result.ExitCode}). {result.Details}".TrimEnd());
+    }
+
+    static async Task<(int ExitCode, string Details)> RunGsutil(string arguments)
+    {
+        using var process = Process.Start(new ProcessStartInfo
         {
             FileName = "cmd.exe",
-            Arguments = $"/c gsutil cp \"{zipPath}\" \"{destination}\"",
+            Arguments = $"/c gsutil {arguments}",
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
             CreateNoWindow = true
-        };
+        }) ?? throw new InvalidOperationException("Could not start gsutil.");
 
-        var process = Process.Start(startInfo);
-        if (process == null)
-        {
-            AnsiConsole.MarkupLine("[red]Failed to start gsutil. Ensure Google Cloud SDK is installed and on PATH.[/]");
-            return false;
-        }
-
-        AnsiConsole.MarkupLine("[cyan]Uploading zip to GCS (gsutil progress below)...[/]");
-        AnsiConsole.WriteLine();
-
-        var outTask = StreamOutputToConsole(process.StandardOutput);
-        var errTask = StreamOutputToConsole(process.StandardError);
+        var output = process.StandardOutput.ReadToEndAsync();
+        var error = process.StandardError.ReadToEndAsync();
         await process.WaitForExitAsync();
-        await Task.WhenAll(outTask, errTask);
+        var diagnostics = await error;
+        var standardOutput = await output;
 
-        if (process.ExitCode != 0)
-        {
-            AnsiConsole.MarkupLine("[red]gsutil upload failed.[/]");
-            AnsiConsole.MarkupLine("[yellow]Run [bold]gcloud auth login[/] if you need to authenticate.[/]");
-            return false;
-        }
-
-        AnsiConsole.MarkupLine("[green]✓ Uploaded to GCS[/]");
-
-        try
-        {
-            File.Delete(zipPath);
-            AnsiConsole.MarkupLine("[dim]  Cleaned up temporary zip file[/]");
-        }
-        catch
-        {
-            AnsiConsole.MarkupLine($"[yellow]  Warning: Could not clean up {zipPath}[/]");
-        }
-
-        return true;
-    }
-
-    static async Task StreamOutputToConsole(StreamReader reader)
-    {
-        var buffer = new char[4096];
-        int count;
-        while ((count = await reader.ReadAsync(buffer.AsMemory())) > 0)
-            Console.Out.Write(buffer.AsSpan(0, count));
+        // Keep the panel concise even when gsutil includes transfer progress in stderr.
+        var details = string.IsNullOrWhiteSpace(diagnostics) ? standardOutput : diagnostics;
+        var lastLines = details.Split(new[] { '\r', '\n' }, StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+            .TakeLast(3);
+        return (process.ExitCode, string.Join(Environment.NewLine, lastLines));
     }
 }
