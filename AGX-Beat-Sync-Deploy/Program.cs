@@ -18,6 +18,17 @@ class Program
 
     static async Task<int> Main(string[] args)
     {
+        // With --url-only, stdout carries nothing but the final URL: everything else goes to stderr.
+        var urlOnly = args.Contains("--url-only");
+        if (urlOnly)
+        {
+            args = args.Where(arg => arg != "--url-only").ToArray();
+            AnsiConsole.Console = AnsiConsole.Create(new AnsiConsoleSettings
+            {
+                Out = new AnsiConsoleOutput(Console.Error)
+            });
+        }
+
         try
         {
             AnsiConsole.Write(new FigletText("AGX Beat Sync Deploy").Color(Color.Aqua));
@@ -45,7 +56,7 @@ class Program
                 return 1;
             }
 
-            return await DeployArchive(publishPath, runtime);
+            return await DeployArchive(publishPath, runtime, urlOnly);
         }
         catch (Exception ex)
         {
@@ -138,7 +149,7 @@ class Program
             });
     }
 
-    static async Task<int> DeployArchive(string publishPath, string runtime)
+    static async Task<int> DeployArchive(string publishPath, string runtime, bool urlOnly)
     {
         var version = DateTime.UtcNow.ToString("yyyy-MM-dd_HH-mm-ss", CultureInfo.InvariantCulture);
         var destination = $"gs://{GcsBucketName}/{runtime}/{version}.zip";
@@ -187,6 +198,12 @@ class Program
             }
 
             AnsiConsole.MarkupLine($"[green]Finalized[/] in {timer.Elapsed.TotalSeconds:F1}s");
+            if (urlOnly)
+            {
+                Console.WriteLine($"https://storage.googleapis.com/{GcsBucketName}/{Uri.EscapeDataString(runtime)}/{version}.zip");
+                return 0;
+            }
+
             AnsiConsole.MarkupLine("[green]✓ Deployment successful![/]");
             AnsiConsole.MarkupLine($"[cyan]Version:[/] {version}");
             AnsiConsole.MarkupLine($"[cyan]GCS Path:[/] {Markup.Escape(destination)}");
